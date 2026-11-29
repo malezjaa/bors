@@ -132,16 +132,37 @@ const columns = columnHelper.columns([
   }),
 ]);
 
-const rollupableNumbers = computed(
-  () => new Set(props.prs.filter((pr) => pr.is_rollupable).map((pr) => pr.number)),
-);
+const prByNumber = computed(() => new Map(props.prs.map((pr) => [pr.number, pr])));
 
-const initialRowSelection: RowSelectionState = {};
-for (const num of props.initialSelectedPrs) {
-  if (rollupableNumbers.value.has(num)) {
-    initialRowSelection[String(num)] = true;
+// Rollups can only include PRs targeting the same base branch. Lock onto
+// first selected or rollupable PR's base branch and skip any PRs targeting a different branch.
+function selectSingleBranchPrs(
+  base: RowSelectionState,
+  prs: Iterable<PullRequest | undefined>,
+  initialBranch: string | null = null,
+): RowSelectionState {
+  let next: RowSelectionState | null = null;
+  let targetBranch = initialBranch;
+
+  for (const pr of prs) {
+    if (!pr || !pr.is_rollupable) {
+      continue;
+    }
+    targetBranch ??= pr.base_branch;
+    const id = String(pr.number);
+    if (pr.base_branch === targetBranch && !(next ?? base)[id]) {
+      next ??= { ...base };
+      next[id] = true;
+    }
   }
+
+  return next ?? base;
 }
+
+const initialRowSelection = selectSingleBranchPrs(
+  {},
+  props.initialSelectedPrs.map((num) => prByNumber.value.get(num)),
+);
 
 function handleGroupByChange(event: Event) {
   const value = (event.target as HTMLSelectElement).value;
@@ -196,7 +217,11 @@ const table = useTable({
   columns,
   data: computed(() => props.prs),
   getRowId: (pr: PullRequest) => String(pr.number),
-  enableRowSelection: (row) => !row.getIsGrouped() && row.original.is_rollupable,
+  enableRowSelection: (row) =>
+    !row.getIsGrouped() && row.original.is_rollupable && isBaseBranchCompatible(row.original),
+  isRowRangeSelectionEvent: (event) =>
+    selectedBaseBranch.value !== null &&
+    Boolean((event as { shiftKey?: boolean }).shiftKey),
   globalFilterFn: multiWordRowFilter,
   groupedColumnMode: false,
   autoResetExpanded: false,
@@ -212,6 +237,20 @@ const table = useTable({
 });
 
 const selectedPrNumbers = computed(() => table.getSelectedRowIds().map(Number));
+const selectedBaseBranch = computed<string | null>(() => {
+  for (const num of selectedPrNumbers.value) {
+    const pr = prByNumber.value.get(num);
+    if (pr) {
+      return pr.base_branch;
+    }
+  }
+  return null;
+});
+
+function isBaseBranchCompatible(pr: PullRequest): boolean {
+  return selectedBaseBranch.value === null || pr.base_branch === selectedBaseBranch.value;
+}
+
 watch(
   selectedPrNumbers,
   (nums) => {
@@ -295,6 +334,23 @@ function handleTableMouseLeave() {
   hoveredRollupMembers.value = new Set();
 }
 
+function handleToggleAllRowsSelected(event: Event) {
+  const input = event.target as HTMLInputElement;
+  if (!input.checked) {
+    table.toggleAllRowsSelected(false);
+    return;
+  }
+
+  const filteredPrs = table.getPreGroupedRowModel().flatRows.map((row) => row.original);
+  const prev = table.atoms.rowSelection.get();
+  const next = selectSingleBranchPrs(prev, filteredPrs, selectedBaseBranch.value);
+  if (next === prev) {
+    input.checked = false;
+    return;
+  }
+  table.setRowSelection(next);
+}
+
 function handleRowClick(event: MouseEvent, row: Row<typeof features, PullRequest>) {
   const target = event.target as HTMLElement | null;
   if (!target || target.closest("a, td.select-checkbox")) {
@@ -303,15 +359,13 @@ function handleRowClick(event: MouseEvent, row: Row<typeof features, PullRequest
 
   const pr = row.original;
   if (isRollup(pr)) {
-    table.setRowSelection((prev) => {
-      const next = { ...prev };
-      for (const memberNum of pr.rollup_members) {
-        if (rollupableNumbers.value.has(memberNum)) {
-          next[String(memberNum)] = true;
-        }
-      }
-      return next;
-    });
+    table.setRowSelection((prev) =>
+      selectSingleBranchPrs(
+        prev,
+        pr.rollup_members.map((num) => prByNumber.value.get(num)),
+        selectedBaseBranch.value,
+      ),
+    );
     return;
   }
 
@@ -447,7 +501,7 @@ function sortIndicator(direction: false | "asc" | "desc"): string {
               aria-label="Select all rollupable pull requests"
               :checked="filteredSelectedCount > 0 && table.getIsAllRowsSelected()"
               :indeterminate="filteredSelectedCount > 0 && !table.getIsAllRowsSelected()"
-              @change="table.getToggleAllRowsSelectedHandler()($event)"
+              @change="handleToggleAllRowsSelected"
             />
             <template v-else-if="!header.isPlaceholder">
               {{ header.column.columnDef.header }}
@@ -493,11 +547,12 @@ function sortIndicator(direction: false | "asc" | "desc"): string {
           >
             <td class="select-checkbox">
               <input
+                v-if="isBaseBranchCompatible(row.original)"
                 type="checkbox"
                 :aria-label="`Select PR #${row.original.number}`"
                 :checked="row.getIsSelected()"
                 :disabled="!row.getCanSelect()"
-                @change="row.getToggleSelectedHandler()($event)"
+                @click="row.getToggleSelectedHandler()($event)"
               />
             </td>
 
